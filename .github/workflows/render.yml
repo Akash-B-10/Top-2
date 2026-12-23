@@ -1,0 +1,163 @@
+name: Render Naughty List Christmas Short (1080x1920)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "board (~4 min preview + audio) or full (final 1080x1920 MP4)"
+        type: choice
+        default: full
+        options:
+          - full
+          - board
+      crf:
+        description: "H.264 quality CRF (18 crisp final, 22 faster draft)"
+        type: string
+        default: "18"
+      workers:
+        description: "Parallel Chromium workers (2-3 recommended)"
+        type: string
+        default: "3"
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Auto-unzip archive & locate workdir
+        id: locate
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP_FILE=$(find . -maxdepth 2 -name "*naughty*.zip" | sort -V | tail -n 1 || true)
+          if [ -z "$ZIP_FILE" ] && [ ! -f "film.html" ] && ! find . -maxdepth 3 -name "film.html" | grep -q .; then
+            ZIP_FILE=$(find . -maxdepth 2 -name "*.zip" | sort -V | tail -n 1 || true)
+          fi
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Unzipping $ZIP_FILE..."
+            unzip -o "$ZIP_FILE" -d .
+          fi
+          FILM_PATH=$(find . -maxdepth 4 -name "film.html" | head -n 1 || true)
+          if [ -z "$FILM_PATH" ]; then
+            echo "ERROR: Could not find film.html in repository!"
+            find . -maxdepth 3
+            exit 1
+          fi
+          WORKDIR=$(dirname "$FILM_PATH")
+          echo "Detected project root: $WORKDIR"
+          echo "workdir=$WORKDIR" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Pre-flight syntax & file check
+        working-directory: ${{ steps.locate.outputs.workdir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in film.html film.js package.json script.json scripts/generate_voice.py scripts/mix.py scripts/render.js; do
+            test -f "$f" || { echo "ERROR: Missing required file $f"; exit 1; }
+          done
+          python3 -m py_compile scripts/generate_voice.py scripts/mix.py
+          node --check scripts/render.js
+          node --input-type=module --check < film.js
+          node --input-type=module --check < data.js
+          echo "Pre-flight syntax check PASSED!"
+
+      - name: Install ffmpeg, espeak-ng, Python packages, Node deps & Chromium
+        working-directory: ${{ steps.locate.outputs.workdir }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg espeak-ng
+          python -m pip install --upgrade pip
+          pip install numpy "edge-tts>=7.2.0"
+          npm install --no-audit --no-fund
+          npx playwright install --with-deps chromium
+
+      - name: Generate Voiceover Audio & Word Timings
+        working-directory: ${{ steps.locate.outputs.workdir }}
+        env:
+          TTS_VOICE: "en-US-AndrewNeural"
+        run: |
+          set -euo pipefail
+          python scripts/generate_voice.py script.json
+          node --input-type=module --check < data.js
+          ls -lh vo.wav mix.wav data.js sfx_cues.json
+
+      - name: Mix Procedural SFX & Score (-14 LUFS)
+        working-directory: ${{ steps.locate.outputs.workdir }}
+        run: |
+          set -euo pipefail
+          python scripts/mix.py vo.wav sfx_cues.json mix.wav
+          ls -lh mix.wav
+
+      - name: Render Storyboard Preview Sheet
+        working-directory: ${{ steps.locate.outputs.workdir }}
+        env:
+          CPU: "1"
+        run: |
+          set -euo pipefail
+          node scripts/render.js board
+          ls -lh board/sheet.jpg
+
+      - name: Upload Storyboard & Audio Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: naughty-list-mc-storyboard-and-audio
+          path: |
+            ${{ steps.locate.outputs.workdir }}/board/
+            ${{ steps.locate.outputs.workdir }}/mix.wav
+            ${{ steps.locate.outputs.workdir }}/vo.wav
+          retention-days: 14
+
+      - name: Restore Cached Video Chunks
+        if: inputs.mode == 'full'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.locate.outputs.workdir }}/parts
+          key: naughty-mc-v1-${{ hashFiles('**/film.js', '**/script.json') }}-${{ github.run_id }}
+          restore-keys: naughty-mc-v1-${{ hashFiles('**/film.js', '**/script.json') }}-
+
+      - name: Full Parallel Render (1080x1920 @ 30fps)
+        if: inputs.mode == 'full'
+        working-directory: ${{ steps.locate.outputs.workdir }}
+        env:
+          WORKERS: ${{ github.event.inputs.workers || '3' }}
+          CRF: ${{ github.event.inputs.crf || '18' }}
+          CPU: "1"
+        run: |
+          set -euo pipefail
+          node scripts/render.js all
+          ls -lh final.mp4
+          ffprobe -v error -show_entries format=duration,size -show_entries stream=codec_name,width,height,r_frame_rate final.mp4
+
+      - name: Save Video Chunks Cache
+        if: always() && inputs.mode == 'full'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.locate.outputs.workdir }}/parts
+          key: naughty-mc-v1-${{ hashFiles('**/film.js', '**/script.json') }}-${{ github.run_id }}
+
+      - name: Upload Final MP4
+        if: inputs.mode == 'full'
+        uses: actions/upload-artifact@v4
+        with:
+          name: naughty-list-mc-1080x1920
+          path: ${{ steps.locate.outputs.workdir }}/final.mp4
+          compression-level: 0
+          retention-days: 14
